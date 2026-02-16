@@ -8,6 +8,9 @@
  *   kotg validate-policy    — Check policy.yaml for errors
  *   kotg tail [--n N]       — Show last N audit log entries
  *   kotg demo               — Run the full demo (mock upstream + gateway + test calls)
+ *   kotg analyze            — Cluster repeated tool calls from the audit log
+ *   kotg propose <id>       — Generate a recipe skeleton from a cluster
+ *   kotg promote <slug>     — Validate and enable a generated recipe
  *
  * All paths are resolved relative to the project root (one level up from src/).
  */
@@ -16,11 +19,16 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { loadPolicy, validatePolicy } from "./policy/loader.js";
-import { loadRecipes } from "./recipes/loader.js";
+import { loadRecipes, loadAllRecipes } from "./recipes/loader.js";
 import { RecipeRegistry } from "./recipes/registry.js";
+import { loadGeneratedHandlers } from "./recipes/generated-loader.js";
 import { AuditWriter } from "./audit/writer.js";
-import { tailAuditLog, formatAuditRecord } from "./audit/reader.js";
+import { readAuditLog, tailAuditLog, formatAuditRecord } from "./audit/reader.js";
 import { createGateway } from "./gateway/server.js";
+import { clusterAuditRecords } from "./analyze/cluster.js";
+import { formatClusters } from "./analyze/formatter.js";
+import { proposeFromCluster } from "./propose/generator.js";
+import { promoteRecipe } from "./promote/promoter.js";
 
 // ── Path resolution ────────────────────────────────────────────────
 
@@ -28,6 +36,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 const POLICY_PATH = resolve(ROOT, "config/policy.yaml");
 const RECIPES_PATH = resolve(ROOT, "config/recipes.yaml");
+const GENERATED_RECIPES_PATH = resolve(ROOT, "config/recipes.generated.yaml");
 const AUDIT_PATH = resolve(ROOT, "data/audit.jsonl");
 const DEFAULT_PORT = 8787;
 const DEFAULT_UPSTREAM = "http://127.0.0.1:9999/rpc";
@@ -44,9 +53,15 @@ Usage:
   kotg tail [--n N]         Show last N audit log entries (default: 20)
   kotg demo                 Run interactive demo with mock upstream
 
+  kotg analyze              Cluster repeated tool calls from the audit log
+  kotg propose <clusterId>  Generate a recipe from a cluster
+  kotg promote <slug>       Validate and enable a generated recipe
+
 Options:
   --port PORT               Override gateway port (default: ${DEFAULT_PORT})
   --upstream URL            Override upstream URL (default: ${DEFAULT_UPSTREAM})
+  --threshold N             Override count threshold for analyze (default: 5)
+  --variance N              Override variance threshold for analyze (default: 0.25)
 `);
 }
 
@@ -72,9 +87,17 @@ async function cmdStart(flags: Record<string, string>): Promise<void> {
   console.log(`  ${policyConfig.rules.length} rules loaded.`);
 
   console.log("Loading recipes...");
-  const recipesConfig = loadRecipes(RECIPES_PATH);
-  const recipeRegistry = new RecipeRegistry(recipesConfig);
+  const recipesConfig = loadAllRecipes(RECIPES_PATH, GENERATED_RECIPES_PATH);
   console.log(`  ${recipesConfig.recipes.length} recipes loaded.`);
+
+  // Load dynamically-imported generated handlers
+  const generatedHandlers = await loadGeneratedHandlers(ROOT);
+  const generatedCount = Object.keys(generatedHandlers).length;
+  if (generatedCount > 0) {
+    console.log(`  ${generatedCount} generated handler(s) loaded.`);
+  }
+
+  const recipeRegistry = new RecipeRegistry(recipesConfig, generatedHandlers);
 
   const auditWriter = new AuditWriter(AUDIT_PATH);
 
@@ -120,6 +143,113 @@ function cmdTail(flags: Record<string, string>): void {
   console.log(`Last ${records.length} audit records:\n`);
   for (const record of records) {
     console.log(formatAuditRecord(record));
+  }
+}
+
+// ── Condensation commands ──────────────────────────────────────────
+
+function cmdAnalyze(flags: Record<string, string>): void {
+  const countThreshold = parseInt(flags.threshold ?? "5", 10);
+  const varianceThreshold = parseFloat(flags.variance ?? "0.25");
+
+  console.log("Reading audit log...");
+  const records = readAuditLog(AUDIT_PATH);
+
+  if (records.length === 0) {
+    console.log("No audit records found. Run `kotg demo` or `kotg start` first.");
+    return;
+  }
+
+  console.log(`  ${records.length} total audit records.`);
+  console.log(`  Clustering upstream tool calls (threshold: count >= ${countThreshold}, variance <= ${varianceThreshold})...\n`);
+
+  const clusters = clusterAuditRecords(records, {
+    countThreshold,
+    varianceThreshold,
+  });
+
+  if (clusters.length === 0) {
+    console.log("No upstream tool-call patterns found.");
+    console.log("Ensure you have audit records for allowed upstream calls.");
+    return;
+  }
+
+  console.log(formatClusters(clusters));
+
+  const candidates = clusters.filter((c) => c.candidate);
+  console.log();
+  if (candidates.length > 0) {
+    console.log(`${candidates.length} candidate(s) ready for proposal.`);
+    console.log(`Run: kotg propose <clusterId>  (e.g., kotg propose ${candidates[0].clusterId})`);
+  } else {
+    console.log("No candidates meet the thresholds yet.");
+    console.log("Keep using tools through the gateway to build up patterns,");
+    console.log("or lower thresholds with --threshold and --variance flags.");
+  }
+}
+
+function cmdPropose(clusterId: string, flags: Record<string, string>): void {
+  if (!clusterId) {
+    console.error("Usage: kotg propose <clusterId>");
+    console.error("Run `kotg analyze` first to see available clusters.");
+    process.exit(1);
+  }
+
+  // Re-run clustering to find the cluster by ID
+  const countThreshold = parseInt(flags.threshold ?? "5", 10);
+  const varianceThreshold = parseFloat(flags.variance ?? "0.25");
+
+  const records = readAuditLog(AUDIT_PATH);
+  const clusters = clusterAuditRecords(records, {
+    countThreshold,
+    varianceThreshold,
+  });
+
+  const cluster = clusters.find((c) => c.clusterId === clusterId);
+  if (!cluster) {
+    console.error(`Cluster "${clusterId}" not found.`);
+    console.error("Run `kotg analyze` to see available clusters.");
+    process.exit(1);
+  }
+
+  console.log(`Proposing recipe from cluster ${clusterId}...`);
+  console.log(`  Tool: ${cluster.toolName}`);
+  console.log(`  Count: ${cluster.count}`);
+  console.log(`  Variance: ${cluster.varianceScore.toFixed(2)}`);
+  console.log();
+
+  const result = proposeFromCluster(cluster, ROOT);
+
+  console.log("Generated files:");
+  console.log(`  Handler:    ${result.handlerPath}`);
+  console.log(`  Fixtures:   ${result.fixturesDir}/ (${result.fixtureCount} file(s))`);
+  console.log(`  README:     ${result.readmePath}`);
+  console.log(`  Recipe:     ${result.recipesYamlPath}`);
+  console.log();
+  console.log("Next steps:");
+  console.log(`  1. Edit the handler at ${result.handlerPath}`);
+  console.log("  2. Replace the pass-through with deterministic logic");
+  console.log("  3. Test against the fixtures");
+  console.log(`  4. Run: kotg promote ${result.slug}`);
+}
+
+function cmdPromote(slug: string): void {
+  if (!slug) {
+    console.error("Usage: kotg promote <slug>");
+    console.error("Run `kotg analyze` and `kotg propose` first.");
+    process.exit(1);
+  }
+
+  console.log(`Promoting recipe "${slug}"...`);
+  console.log();
+
+  const result = promoteRecipe(slug, ROOT);
+
+  if (result.success) {
+    console.log(result.message);
+  } else {
+    console.error(result.message);
+    process.exit(1);
   }
 }
 
@@ -250,6 +380,7 @@ async function cmdDemo(): Promise<void> {
   console.log("  kotg tail --n 20       View audit log");
   console.log("  kotg validate-policy   Check your policy");
   console.log("  kotg start             Run the gateway standalone");
+  console.log("  kotg analyze           Cluster repeated tool calls");
 
   // Cleanup
   await gateway.close();
@@ -261,6 +392,7 @@ async function cmdDemo(): Promise<void> {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const command = args[0];
+  const positional = args[1]; // For propose <clusterId> and promote <slug>
   const flags = parseArgs(args.slice(1));
 
   switch (command) {
@@ -275,6 +407,15 @@ async function main(): Promise<void> {
       break;
     case "demo":
       await cmdDemo();
+      break;
+    case "analyze":
+      cmdAnalyze(flags);
+      break;
+    case "propose":
+      cmdPropose(positional, flags);
+      break;
+    case "promote":
+      cmdPromote(positional);
       break;
     default:
       usage();

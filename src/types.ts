@@ -103,5 +103,43 @@ export interface AuditRecord {
   /** SHA-256 of the JSON-serialized params — useful for correlation without
    *  logging potentially sensitive parameter values. */
   paramsHash: string;
+  /** Full params stored for condensation analysis (analyze → propose → promote).
+   *  Only present for records written after the condensation feature was added.
+   *  Kept local-only — never leaves the machine. */
+  params?: Record<string, unknown>;
   error?: string;
+}
+
+// ── Condensation (analyze → propose → promote) ─────────────────────
+
+export interface Cluster {
+  /** Stable identifier for this cluster, e.g. "c0", "c1". */
+  clusterId: string;
+  /** The MCP tool name shared by all records in this cluster. */
+  toolName: string;
+  /** Total number of audit records in this cluster. */
+  count: number;
+  /** ISO timestamp of the most recent record. */
+  lastSeen: string;
+  /** 0 = all raw args identical; approaching 1 = highly varied raw args.
+   *  Measures how much the un-normalized args differ within this cluster. */
+  varianceScore: number;
+  /** True if count >= threshold AND varianceScore <= threshold. */
+  candidate: boolean;
+  /** The normalized args fingerprint shared by records in this cluster. */
+  fingerprint: string;
+  /** Representative normalized args for proposal generation. */
+  normalizedArgs: Record<string, unknown>;
+  /** Up to 5 sample raw args for fixture generation. */
+  sampleArgs: Record<string, unknown>[];
+}
+
+export interface GeneratedRecipeEntry {
+  name: string;
+  handler: string;
+  description: string;
+  slug: string;
+  enabled: boolean;
+  clusterId: string;
+  generatedAt: string;
 }

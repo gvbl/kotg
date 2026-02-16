@@ -55,6 +55,7 @@ export class AuditWriter {
       durationMs: opts.durationMs,
       upstreamUrl: opts.upstreamUrl,
       paramsHash,
+      params: opts.params,
       error: opts.error,
     });
   }

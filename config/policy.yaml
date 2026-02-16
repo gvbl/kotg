@@ -1,0 +1,62 @@
+# KOTG Policy Configuration
+# See docs/POLICY.md for full schema reference.
+#
+# Rules are evaluated in order. Deny rules always take precedence over allow
+# rules at the same specificity level. More specific tool-name patterns take
+# precedence over broader ones.
+#
+# Pattern matching uses glob syntax via minimatch:
+#   "github.*"          matches github.createPullRequest, github.listRepos, etc.
+#   "filesystem.write"  matches only that exact tool name.
+#   "*"                 matches everything (default fallback).
+
+rules:
+  # --- Deny rules (evaluated first at each specificity tier) ---
+
+  - id: deny-filesystem-write
+    action: deny
+    tool: "filesystem.write"
+    reason: "Direct filesystem writes are not permitted through the proxy."
+
+  - id: deny-filesystem-delete
+    action: deny
+    tool: "filesystem.delete"
+    reason: "Filesystem deletions are blocked by policy."
+
+  - id: deny-shell
+    action: deny
+    tool: "shell.*"
+    reason: "Shell execution tools are not permitted."
+
+  # --- Allow rules with parameter constraints ---
+
+  - id: allow-github-pr
+    action: allow
+    tool: "github.createPullRequest"
+    params:
+      base:
+        oneOf: ["main", "develop"]
+      draft:
+        equals: true
+
+  - id: allow-github-read
+    action: allow
+    tool: "github.get*"
+
+  - id: allow-search
+    action: allow
+    tool: "search.*"
+
+  # --- Allow recipes (these are also matched by the recipe engine, but
+  #     having an explicit allow rule makes policy auditing clearer) ---
+
+  - id: allow-util
+    action: allow
+    tool: "util.*"
+
+  # --- Default: deny anything not explicitly allowed ---
+
+  - id: default-deny
+    action: deny
+    tool: "*"
+    reason: "No matching allow rule. Tool call denied by default policy."

@@ -1,0 +1,16 @@
+# KOTG Recipes Configuration
+# See docs/RECIPES.md for full schema reference.
+#
+# Recipes are deterministic local tool handlers. When an incoming tool call
+# matches a recipe name, KOTG executes the handler locally instead of
+# forwarding the request upstream. This is useful for pure functions that
+# don't need external state.
+
+recipes:
+  - name: util.sha256
+    handler: sha256
+    description: "Compute SHA-256 hash of the input string."
+
+  - name: util.normalizeText
+    handler: normalizeText
+    description: "Trim whitespace and normalize newlines in the input text."
